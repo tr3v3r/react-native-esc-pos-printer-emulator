@@ -37,6 +37,11 @@ export const UI_HTML = /* html */ `<!DOCTYPE html>
   .warn { margin-top: 16px; padding: 8px 12px; color: #b26b00; font: 11px system-ui; border-top: 1px solid #eee; }
   .empty { color: #777; margin-top: 30vh; }
   canvas { image-rendering: pixelated; }
+  footer { display: flex; gap: 8px; }
+  button.on { background: #5865f2; }
+  #logs { display: none; position: fixed; left: 300px; right: 0; bottom: 0; height: 38vh; background: #111214; border-top: 1px solid #000;
+    overflow: auto; padding: 8px 12px; font: 11px/1.5 Menlo, Consolas, monospace; color: #b5bac1; white-space: pre-wrap; word-break: break-all; }
+  #logs.open { display: block; }
 </style>
 </head>
 <body>
@@ -46,9 +51,10 @@ export const UI_HTML = /* html */ `<!DOCTYPE html>
     <div class="meta" id="meta">…</div>
   </header>
   <div id="list"></div>
-  <footer><button id="clear">Clear receipts</button></footer>
+  <footer><button id="clear">Clear receipts</button><button id="toggle-logs">Logs</button></footer>
 </aside>
 <main id="main"><div class="empty">Waiting for a print job…</div></main>
+<div id="logs"></div>
 <script>
 const DOTS = 576, PAPER_PX = 384, BASE_PX = 13.3; // 48 columns of Font A
 let receipts = [], selected = null, printer = {};
@@ -141,6 +147,23 @@ events.addEventListener('receipt', (e) => { const r = JSON.parse(e.data); receip
 events.addEventListener('connection', (e) => { printer.connections = JSON.parse(e.data).connections; renderMeta(); });
 events.addEventListener('cleared', () => { receipts = []; selected = null; renderList(); renderReceipt(); });
 document.getElementById('clear').onclick = () => fetch('/api/receipts', { method: 'DELETE' });
+
+const logsEl = document.getElementById('logs'), logsBtn = document.getElementById('toggle-logs');
+function appendLog(line) {
+  const atBottom = logsEl.scrollTop + logsEl.clientHeight >= logsEl.scrollHeight - 4;
+  logsEl.textContent += line + '\\n';
+  if (logsEl.textContent.length > 200000) logsEl.textContent = logsEl.textContent.slice(-150000);
+  if (atBottom) logsEl.scrollTop = logsEl.scrollHeight;
+}
+logsBtn.onclick = async () => {
+  const open = logsEl.classList.toggle('open');
+  logsBtn.classList.toggle('on', open);
+  if (open && !logsEl.textContent) {
+    (await (await fetch('/api/logs')).json()).forEach(appendLog);
+    logsEl.scrollTop = logsEl.scrollHeight;
+  }
+};
+events.addEventListener('log', (e) => { if (logsEl.textContent) appendLog(JSON.parse(e.data)); });
 load();
 </script>
 </body>

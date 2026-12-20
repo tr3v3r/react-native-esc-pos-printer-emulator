@@ -1,8 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { PrinterEmulator } from './emulator.ts';
-import { createHttpServer } from './http-server.ts';
-import { createIdentity, formatMac } from './printer.ts';
+import { startEmulatorApp } from './app.ts';
 
 const { values } = parseArgs({
   options: {
@@ -28,26 +26,21 @@ if (values.help) {
   process.exit(0);
 }
 
-const log = (m: string) => console.log(`${new Date().toISOString().slice(11, 23)} ${m}`);
-const identity = createIdentity(values.model!, values.serial!);
-const emulator = new PrinterEmulator({
-  identity,
-  tcpPort: Number(values['tcp-port']),
-  advertisedAddress: values.address,
-  verbose: values.verbose,
-  log,
-});
-
 try {
-  await emulator.start();
+  const app = await startEmulatorApp({
+    model: values.model!,
+    serial: values.serial!,
+    tcpPort: Number(values['tcp-port']),
+    httpPort: Number(values['http-port']),
+    address: values.address,
+    verbose: values.verbose,
+    echo: true,
+  });
+  const shutdown = () => app.stop().finally(() => process.exit(0));
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 } catch (e) {
   const err = e as NodeJS.ErrnoException;
-  log(`Failed to start: ${err.message}${err.code === 'EADDRINUSE' ? ' (is another emulator or printer service running?)' : ''}`);
+  console.error(`Failed to start: ${err.message}${err.code === 'EADDRINUSE' ? ' (is another emulator or printer service running?)' : ''}`);
   process.exit(1);
 }
-createHttpServer(emulator, Number(values['http-port']), log);
-log(`Emulating Epson ${identity.model} (MAC ${formatMac(identity.macAddress)})`);
-
-const shutdown = () => emulator.stop().finally(() => process.exit(0));
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);

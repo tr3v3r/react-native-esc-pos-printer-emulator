@@ -35,7 +35,38 @@ Verified with Epson ePOS SDK **2.39.0** (iOS) through the `react-native-esc-pos-
 | Error states (cover open, paper end, offline) | ❌ not yet. The printer always reports healthy |
 | Bluetooth / USB targets | ❌ network (TCP) only |
 
-## Usage
+## Desktop app (macOS / Windows)
+
+The same emulator and viewer packaged with Electron. It runs the same code as the CLI and serves the same web UI, so
+`http://localhost:8080` keeps working in a browser while the app runs.
+
+| Platform | Download (GitHub Releases / CI artifacts) |
+|---|---|
+| macOS (Apple silicon / Intel) | `esc-pos-printer-emulator-<version>-mac-arm64.dmg` / `-mac-x64.dmg` (also `.zip`) |
+| Windows (x64 / ARM64) | `esc-pos-printer-emulator-<version>-win-x64.exe` / `-win-arm64.exe` installer, or `-win-portable-x64.exe` |
+
+- **Menu → Printer:** open the viewer in your browser, clear receipts (⌘/Ctrl+K), toggle verbose logging.
+- **Logs** button in the viewer: live emulator log, since the app has no terminal.
+- Only one instance can run, because TCP 9100 and UDP 3289 are exclusive. If 8080 is taken, the viewer moves to a free port.
+- **Builds are not code-signed.**
+  - macOS: on first launch, right-click the app → **Open**, or run
+    `xattr -dr com.apple.quarantine "/Applications/ESC-POS Printer Emulator.app"`.
+  - Windows: SmartScreen → **More info → Run anyway**.
+  - Allow incoming connections when the firewall asks, so devices on the LAN can reach the printer.
+
+Build locally:
+
+```bash
+npm run desktop     # run from source
+npm run dist:mac    # release/*.dmg, *.zip   (arm64 + x64)
+npm run dist:win    # release/*.exe          (NSIS x64 + arm64, portable x64); also works on macOS without Wine
+```
+
+CI (`.github/workflows/ci.yml`) builds both platforms on native runners. It launches each packaged app, runs
+`scripts/smoke-test.mjs` (ENPC discovery, TCP status, print and acknowledgement, REST), and publishes a GitHub
+release for `v*` tags.
+
+## Usage (CLI)
 
 ```bash
 npm install
@@ -43,6 +74,7 @@ npm run build
 npm start            # or: node dist/index.js --verbose
 # development (Node ≥ 22.18 runs the TypeScript sources directly):
 npm run dev
+npm run smoke-test   # end-to-end check against a running emulator
 ```
 
 Then open **http://localhost:8080** for the receipt viewer.
@@ -70,7 +102,8 @@ UDP 3289 (discovery) and TCP 9100 must be free. Stop any other printer emulator 
 | GET | `/api/receipts` | All receipts, newest first (max. 100) |
 | GET | `/api/receipts/last` | The latest receipt (404 when there is none) |
 | DELETE | `/api/receipts` | Clear all receipts |
-| GET | `/api/events` | Server-Sent Events: `receipt`, `connection`, `cleared` |
+| GET | `/api/logs` | Recent emulator log lines (max. 500) |
+| GET | `/api/events` | Server-Sent Events: `receipt`, `connection`, `cleared`, `log` |
 
 A receipt is a list of blocks (`line` with styled `runs`, `image`, `barcode`, `qrcode`, `cut`, `pulse`).
 That makes it easy to assert on in automated tests:
