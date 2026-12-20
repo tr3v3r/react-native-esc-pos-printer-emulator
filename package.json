@@ -1,0 +1,50 @@
+{
+  "name": "react-native-esc-pos-printer-emulator",
+  "version": "0.1.0",
+  "description": "Epson TM printer emulator for testing apps built on the Epson ePOS SDK (react-native-esc-pos-printer) without hardware",
+  "type": "module",
+  "bin": {
+    "esc-pos-printer-emulator": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "node src/index.ts --verbose",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "prepare": "npm run build"
+  },
+  "keywords": [
+    "epson",
+    "epos",
+    "esc-pos",
+    "printer",
+    "emulator",
+    "react-native",
+    "react-native-esc-pos-printer"
+  ],
+  "author": "Aliaksei Astafyeu <lochost40@gmail.com> (https://github.com/tr3v3r)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tr3v3r/react-native-esc-pos-printer-emulator.git"
+  },
+  "bugs": {
+    "url": "https://github.com/tr3v3r/react-native-esc-pos-printer-emulator/issues"
+  },
+  "homepage": "https://github.com/tr3v3r/react-native-esc-pos-printer-emulator#readme",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  }
+}
