@@ -5,8 +5,15 @@ import { randomUUID } from 'node:crypto';
 import { ENPC_PORT, describe, parseHeader, reply as enpcReply } from './enpc.ts';
 import { EscPosParser, type Block } from './escpos-parser.ts';
 import { gatewayGuess, interfaceFor, isLocalAddress } from './network.ts';
-import { PortOwners, ipv4ToInt, type PrinterIdentity } from './printer.ts';
-import { respond } from './query-responder.ts';
+import {
+  DEFAULT_STATE,
+  PortOwners,
+  ipv4ToInt,
+  printBlocker,
+  type PrinterIdentity,
+  type PrinterState,
+} from './printer.ts';
+import { asbStatus, respond } from './query-responder.ts';
 
 export interface EmulatorOptions {
   identity: PrinterIdentity;
@@ -32,6 +39,13 @@ export interface Receipt {
 export interface EmulatorEvents {
   receipt: [Receipt];
   connection: [{ peer: string; connected: boolean }];
+  state: [PrinterState];
+}
+
+interface Connection {
+  socket: net.Socket;
+  peer: string;
+  asb: boolean;
 }
 
 const MAX_RECEIPTS = 100;
@@ -39,6 +53,8 @@ const MAX_RECEIPTS = 100;
 export class PrinterEmulator extends EventEmitter<EmulatorEvents> {
   readonly receipts: Receipt[] = [];
   readonly owners = new PortOwners();
+  private currentState: PrinterState = { ...DEFAULT_STATE };
+  private readonly connections = new Set<Connection>();
   private udp: dgram.Socket[] = [];
   private tcp?: net.Server;
   private readonly opts: Required<Omit<EmulatorOptions, 'advertisedAddress'>> & { advertisedAddress?: string };
@@ -73,6 +89,35 @@ export class PrinterEmulator extends EventEmitter<EmulatorEvents> {
     this.receipts.length = 0;
   }
 
+  get state(): PrinterState {
+    return { ...this.currentState };
+  }
+
+  /**
+   * Changes the simulated hardware state. Clients with Automatic Status Back enabled
+   * get the new status pushed, as a real printer does when its cover or paper changes.
+   */
+  setState(update: Partial<PrinterState>): PrinterState {
+    const previous = this.currentState;
+    const next = { ...previous, ...update };
+    this.currentState = next;
+    const changed = (Object.keys(next) as (keyof PrinterState)[]).filter((k) => next[k] !== previous[k]);
+    if (changed.length === 0) return this.state;
+    this.log(`[state] ${changed.map((k) => `${k}=${next[k]}`).join(', ')}`);
+    if (!next.connected) {
+      for (const c of this.connections) c.socket.destroy();
+    } else {
+      const asb = Buffer.from(asbStatus(next));
+      for (const c of this.connections) {
+        if (!c.asb) continue;
+        this.debug(`[tcp] ${c.peer} ← ${hex(asb)} (ASB)`);
+        c.socket.write(asb);
+      }
+    }
+    this.emit('state', this.state);
+    return this.state;
+  }
+
   private log(message: string): void {
     this.opts.log(message);
   }
@@ -98,6 +143,10 @@ export class PrinterEmulator extends EventEmitter<EmulatorEvents> {
     const handler = (receivedOn: dgram.Socket) => (msg: Buffer, rinfo: dgram.RemoteInfo) => {
       const header = parseHeader(msg);
       if (!header) return;
+      if (!this.currentState.connected) {
+        this.debug(`[enpc] ${rinfo.address}:${rinfo.port} → ${describe(header)} ignored (printer disconnected)`);
+        return;
+      }
       const local = loopback && isLocalAddress(rinfo.address);
       const iface = local
         ? { name: 'lo0', address: '127.0.0.1', netmask: '255.0.0.0' }
@@ -159,6 +208,13 @@ export class PrinterEmulator extends EventEmitter<EmulatorEvents> {
 
   private handleConnection(socket: net.Socket): void {
     const peer = `${socket.remoteAddress?.replace('::ffff:', '')}:${socket.remotePort}`;
+    if (!this.currentState.connected) {
+      this.log(`[tcp] refused ${peer} (printer disconnected)`);
+      socket.destroy();
+      return;
+    }
+    const connection: Connection = { socket, peer, asb: false };
+    this.connections.add(connection);
     const ownerId = this.owners.connected(ipv4ToInt(socket.remoteAddress ?? ''));
     this.log(`[tcp] connected ${peer}`);
     this.emit('connection', { peer, connected: true });
@@ -168,7 +224,14 @@ export class PrinterEmulator extends EventEmitter<EmulatorEvents> {
     let jobBytes = 0;
     let idleTimer: NodeJS.Timeout | undefined;
 
+    const discardJob = () => {
+      clearTimeout(idleTimer);
+      if (parser.hasContent) parser = new EscPosParser();
+      jobBytes = 0;
+    };
+
     const finishJob = (reason: string) => {
+      if (printBlocker(this.currentState)) return discardJob();
       clearTimeout(idleTimer);
       const blocks = parser.finish();
       if (blocks.length === 0) return;
@@ -191,18 +254,28 @@ export class PrinterEmulator extends EventEmitter<EmulatorEvents> {
 
     socket.on('data', (chunk) => {
       this.debug(`[tcp] ${peer} → ${chunk.length}B ${hex(chunk)}`);
-      const result = respond(pending.length ? Buffer.concat([pending, chunk]) : chunk, this.opts.identity);
+      const state = this.currentState;
+      const result = respond(pending.length ? Buffer.concat([pending, chunk]) : chunk, this.opts.identity, state);
       pending = result.pending;
+      if (result.asbEnabled !== undefined) connection.asb = result.asbEnabled;
       for (const r of result.replies) {
         this.debug(`[tcp] ${peer} ← ${hex(r)}`);
         socket.write(r);
+      }
+      // A printer that can't print drops the job and never echoes its GS ( H process ID;
+      // the SDK reports the error from the status it was sent.
+      const blocker = printBlocker(state);
+      if (blocker) {
+        discardJob();
+        if (result.jobEnded) this.log(`[tcp] job from ${peer} not printed: ${blocker}`);
+        return;
       }
       if (result.content.length) {
         jobBytes += result.content.length;
         parser.feed(result.content);
       }
       // The SDK ends every sendData() with GS ( H and waits for its echo (37 22 …).
-      if (result.replies.some((r) => r[0] === 0x37 && r[1] === 0x22)) {
+      if (result.jobEnded) {
         finishJob('job end');
       } else if (parser.hasContent) {
         clearTimeout(idleTimer);
@@ -210,6 +283,7 @@ export class PrinterEmulator extends EventEmitter<EmulatorEvents> {
       }
     });
     socket.on('close', () => {
+      this.connections.delete(connection);
       finishJob('disconnect');
       this.owners.disconnected(ownerId);
       this.log(`[tcp] disconnected ${peer}`);

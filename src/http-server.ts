@@ -1,6 +1,6 @@
 import http from 'node:http';
 import type { PrinterEmulator, Receipt } from './emulator.ts';
-import { formatMac } from './printer.ts';
+import { formatMac, parseStateUpdate } from './printer.ts';
 import { UI_HTML } from './ui.ts';
 
 export interface HttpServerOptions {
@@ -18,17 +18,30 @@ export function createHttpServer(emulator: PrinterEmulator, port: number, opts: 
   };
   emulator.on('receipt', (r: Receipt) => broadcast('receipt', r));
   emulator.on('connection', (c) => broadcast('connection', { ...c, connections: emulator.owners.connectionCount }));
+  emulator.on('state', (state) => broadcast('state', state));
   opts.onLog((line) => broadcast('log', line));
 
   const json = (res: http.ServerResponse, data: unknown, status = 200) => {
-    res.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    res.writeHead(status, {
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, PATCH, PUT, DELETE',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    });
     res.end(JSON.stringify(data));
   };
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const method = req.method ?? 'GET';
-    if (method === 'GET' && url.pathname === '/') {
+    if (method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, PATCH, PUT, DELETE',
+        'Access-Control-Allow-Headers': 'Content-Type',
+      });
+      res.end();
+    } else if (method === 'GET' && url.pathname === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(UI_HTML);
     } else if (url.pathname === '/favicon.ico') {
@@ -41,7 +54,18 @@ export function createHttpServer(emulator: PrinterEmulator, port: number, opts: 
         serialNumber: id.serialNumber,
         macAddress: formatMac(id.macAddress),
         connections: emulator.owners.connectionCount,
+        state: emulator.state,
       });
+    } else if (method === 'GET' && url.pathname === '/api/printer/state') {
+      json(res, emulator.state);
+    } else if ((method === 'PATCH' || method === 'PUT') && url.pathname === '/api/printer/state') {
+      readJson(req)
+        .then((body) => {
+          const update = parseStateUpdate(body);
+          if (typeof update === 'string') json(res, { error: update }, 400);
+          else json(res, emulator.setState(update));
+        })
+        .catch(() => json(res, { error: 'Invalid JSON body' }, 400));
     } else if (method === 'GET' && url.pathname === '/api/logs') {
       json(res, opts.logs);
     } else if (method === 'GET' && url.pathname === '/api/receipts') {
@@ -70,4 +94,15 @@ export function createHttpServer(emulator: PrinterEmulator, port: number, opts: 
       resolve(server);
     });
   });
+}
+
+async function readJson(req: http.IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > 64 * 1024) throw new Error('Body too large');
+    chunks.push(chunk as Buffer);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }

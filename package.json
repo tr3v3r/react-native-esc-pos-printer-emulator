@@ -1,6 +1,6 @@
 {
   "name": "react-native-esc-pos-printer-emulator",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Epson TM printer emulator for testing apps built on the Epson ePOS SDK (react-native-esc-pos-printer) without hardware",
   "type": "module",
   "bin": {

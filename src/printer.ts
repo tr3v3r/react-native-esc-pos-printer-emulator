@@ -21,6 +21,52 @@ export function createIdentity(model: string, serialNumber: string): PrinterIden
   };
 }
 
+export type PaperState = 'ok' | 'near-end' | 'empty';
+
+/** Simulated hardware state, changed from the viewer's printer settings or the REST API. */
+export interface PrinterState {
+  /** Off: the printer is unreachable (connections dropped, discovery unanswered), like when powered off. */
+  connected: boolean;
+  /** Off: the printer is put offline. It is also offline while the cover is open or the paper is empty. */
+  online: boolean;
+  coverOpen: boolean;
+  paper: PaperState;
+}
+
+export const DEFAULT_STATE: PrinterState = { connected: true, online: true, coverOpen: false, paper: 'ok' };
+
+const PAPER_STATES: readonly PaperState[] = ['ok', 'near-end', 'empty'];
+
+/** Validates a partial state update; returns an error message for invalid input. */
+export function parseStateUpdate(input: unknown): Partial<PrinterState> | string {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) return 'Expected a JSON object';
+  const update: Partial<PrinterState> = {};
+  for (const [key, value] of Object.entries(input)) {
+    if (key === 'connected' || key === 'online' || key === 'coverOpen') {
+      if (typeof value !== 'boolean') return `"${key}" must be a boolean`;
+      update[key] = value;
+    } else if (key === 'paper') {
+      if (!PAPER_STATES.includes(value as PaperState)) return `"paper" must be one of ${PAPER_STATES.join(', ')}`;
+      update.paper = value as PaperState;
+    } else {
+      return `Unknown field "${key}"`;
+    }
+  }
+  return update;
+}
+
+export function isOffline(state: PrinterState): boolean {
+  return !state.online || state.coverOpen || state.paper === 'empty';
+}
+
+/** Why a job can't print, or undefined when it can. */
+export function printBlocker(state: PrinterState): string | undefined {
+  if (state.coverOpen) return 'cover open';
+  if (state.paper === 'empty') return 'paper empty';
+  if (!state.online) return 'offline';
+  return undefined;
+}
+
 export function formatMac(mac: number[]): string {
   return mac.map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':');
 }

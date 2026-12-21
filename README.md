@@ -26,13 +26,13 @@ Verified with Epson ePOS SDK **2.39.0** (iOS) through the `react-native-esc-pos-
 | Feature | Status |
 |---|---|
 | `usePrintersDiscovery` / `Discovery.start` (TCP) | ✅ printer is listed with model, MAC, IP and `target` |
-| `connect` / `monitorPrinter` / status | ✅ online, paper OK, cover closed, no errors |
+| `connect` / `monitorPrinter` / status | ✅ online, paper OK, cover closed, no errors (by default) |
 | `sendData` (print) completion | ✅ resolves (`GS ( H` process-ID echo) |
 | Text: size, bold, underline, reverse, font, alignment, feeds | ✅ rendered |
 | Raster images (`GS v 0`, `GS ( L`) | ✅ rendered |
 | Barcodes, QR codes | ⚠️ shown as labelled placeholders with their data |
 | Cut, drawer pulse | ✅ shown as markers |
-| Error states (cover open, paper end, offline) | ❌ not yet. The printer always reports healthy |
+| Printer states (connected, online, cover open, paper OK / near end / empty) | ✅ set from the viewer or the REST API, see [Printer state](#printer-state) |
 | Bluetooth / USB targets | ❌ network (TCP) only |
 
 ## Desktop app (macOS / Windows)
@@ -94,24 +94,49 @@ UDP 3289 (discovery) and TCP 9100 must be free. Stop any other printer emulator 
 > `TCPS:`. A target can't carry a port (e.g. `TCP:127.0.0.1:8082` is not supported), and ENPC always uses UDP 3289.
 > `--tcp-port` only helps clients that write raw ESC/POS to a socket themselves.
 
+### Printer state
+
+Click the printer at the top of the viewer's sidebar to open its settings and emulate:
+
+| Setting | Effect |
+|---|---|
+| **Connected** | Off: the printer is unreachable, like when it's powered off. Open connections are dropped, new ones are refused and discovery is not answered. |
+| **Online** | Off: the printer reports itself offline. It is also offline while the cover is open or the paper is empty. |
+| **Cover open** | Reports the cover open (and offline). |
+| **Paper** | `OK`, `Near end` (still prints) or `Empty` (offline). |
+
+The status is reported through real-time status (`DLE EOT`) and Automatic Status Back. Like a real printer, the
+emulator pushes a new ASB to connected clients when a setting changes, so `monitorPrinter` updates live. While the
+cover is open, the paper is empty or the printer is offline, jobs are not printed and their `GS ( H` process ID is not
+echoed, so `sendData` fails instead of resolving.
+
 ### REST API
 
 | Method | Path | |
 |---|---|---|
-| GET | `/api/printer` | Model, serial, MAC and the number of open connections |
+| GET | `/api/printer` | Model, serial, MAC, the number of open connections and the printer `state` |
+| GET | `/api/printer/state` | `{ connected, online, coverOpen, paper }`, `paper` is `ok`, `near-end` or `empty` |
+| PATCH | `/api/printer/state` | Change some of the state, e.g. `{ "coverOpen": true }`. Returns the new state |
 | GET | `/api/receipts` | All receipts, newest first (max. 100) |
 | GET | `/api/receipts/last` | The latest receipt (404 when there is none) |
 | DELETE | `/api/receipts` | Clear all receipts |
 | GET | `/api/logs` | Recent emulator log lines (max. 500) |
-| GET | `/api/events` | Server-Sent Events: `receipt`, `connection`, `cleared`, `log` |
+| GET | `/api/events` | Server-Sent Events: `receipt`, `connection`, `state`, `cleared`, `log` |
 
 A receipt is a list of blocks (`line` with styled `runs`, `image`, `barcode`, `qrcode`, `cut`, `pulse`).
-That makes it easy to assert on in automated tests:
+That makes it easy to assert on in automated tests, and the state API lets tests drive error paths:
 
 ```js
 const receipt = await (await fetch('http://localhost:8080/api/receipts/last')).json();
 const text = receipt.blocks.filter((b) => b.type === 'line').map((b) => b.runs.map((r) => r.text).join(''));
 expect(text).toContain('Total 12.50 EUR');
+
+await fetch('http://localhost:8080/api/printer/state', {
+  method: 'PATCH',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ paper: 'empty' }),
+});
+// …the next print should fail with a paper-empty error
 ```
 
 ## Connecting from the app
@@ -161,7 +186,7 @@ lives at `127.0.0.1`.
 
 ## Roadmap
 
-- Error and state simulation from the viewer (cover open, paper empty or near end, offline), pushed as ASB
+- More state simulation (drawer, mechanical / cutter errors, battery for mobile models)
 - Real barcode and QR rendering
 - Android emulator: the emulator reaches the host as `10.0.2.2`, and UDP discovery through the emulator NAT needs checking
 - Several virtual printers (different ports or IP aliases)

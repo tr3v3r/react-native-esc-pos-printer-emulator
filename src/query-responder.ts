@@ -1,8 +1,8 @@
-import type { PrinterIdentity } from './printer.ts';
+import { DEFAULT_STATE, isOffline, printBlocker, type PrinterIdentity, type PrinterState } from './printer.ts';
 
 /**
  * Answers the ESC/POS queries an Epson TM printer answers on its print socket,
- * with the values of a healthy, online printer with paper.
+ * reporting the simulated state (online, cover, paper).
  *
  * The ePOS SDK's connect sequence enables Automatic Status Back, asks for status
  * and configuration, and waits for each reply; after each job it sends `GS ( H`
@@ -18,18 +18,42 @@ export interface ResponderResult {
   content: Buffer;
   /** A query cut off at the end of the chunk; prepend it to the next chunk. */
   pending: Buffer;
+  /** Set when the chunk enabled (`GS a n`, n ≠ 0) or disabled Automatic Status Back. */
+  asbEnabled?: boolean;
+  /** The chunk contained `GS ( H` (process ID), which the SDK sends at the end of every job. */
+  jobEnded: boolean;
 }
 
-const PRINTER_STATUS = 0x16; // DLE EOT 1
-const OFFLINE_STATUS = 0x12; // DLE EOT 2: nothing offline
-const ERROR_STATUS = 0x12; // DLE EOT 3: no errors
-const PAPER_STATUS = 0x12; // DLE EOT 4: paper present
-export const ASB_STATUS = [0x14, 0x00, 0x00, 0x0f];
 const EXTENDED_ASB = [0x39, 0x41, 0x40, 0x00];
 
-type Reply = (identity: PrinterIdentity) => number[];
+/** The 4-byte Automatic Status Back the printer sends when enabled and whenever its status changes. */
+export function asbStatus(state: PrinterState): number[] {
+  const paper = (state.paper === 'ok' ? 0 : 0x03) | (state.paper === 'empty' ? 0x0c : 0);
+  return [
+    0x14 | (isOffline(state) ? 0x08 : 0) | (state.coverOpen ? 0x20 : 0), // drawer pin high, fixed bit 4
+    0x00, // no mechanical, cutter or unrecoverable errors
+    paper, // bits 0-1 near end, bits 2-3 paper end
+    0x0f,
+  ];
+}
+
+/** DLE EOT n real-time status. */
+function realTimeStatus(n: number, state: PrinterState): number {
+  switch (n) {
+    case 2: // offline cause
+      return 0x12 | (state.coverOpen ? 0x04 : 0) | (state.paper === 'empty' ? 0x20 : 0);
+    case 3: // error cause
+      return 0x12;
+    case 4: // roll paper sensor
+      return 0x12 | (state.paper === 'ok' ? 0 : 0x0c) | (state.paper === 'empty' ? 0x60 : 0);
+    default: // printer status
+      return 0x16 | (isOffline(state) ? 0x08 : 0);
+  }
+}
+
+type Reply = (identity: PrinterIdentity, state: PrinterState) => number[];
 type Match =
-  | { kind: 'complete'; length: number; reply?: Reply }
+  | { kind: 'complete'; length: number; reply?: Reply; asb?: boolean; jobEnd?: boolean }
   /** A printable command whose binary payload must not be scanned for queries. */
   | { kind: 'passthrough'; length: number }
   | { kind: 'incomplete' }
@@ -38,16 +62,20 @@ type Match =
 const NONE: Match = { kind: 'none' };
 const INCOMPLETE: Match = { kind: 'incomplete' };
 
-export function respond(data: Buffer, identity: PrinterIdentity): ResponderResult {
+export function respond(data: Buffer, identity: PrinterIdentity, state: PrinterState = DEFAULT_STATE): ResponderResult {
   const replies: Buffer[] = [];
   const content: number[] = [];
   let pending: Buffer = Buffer.alloc(0);
+  let asbEnabled: boolean | undefined;
+  let jobEnded = false;
   let i = 0;
   while (i < data.length) {
     const m = match(data, i);
     if (m.kind === 'complete') {
+      if (m.asb !== undefined) asbEnabled = m.asb;
+      if (m.jobEnd) jobEnded = true;
       if (m.reply) {
-        const bytes = m.reply(identity);
+        const bytes = m.reply(identity, state);
         if (bytes.length > 0) replies.push(Buffer.from(bytes));
       }
       i += m.length;
@@ -62,28 +90,28 @@ export function respond(data: Buffer, identity: PrinterIdentity): ResponderResul
       i += 1;
     }
   }
-  return { replies, content: Buffer.from(content), pending };
+  return { replies, content: Buffer.from(content), pending, jobEnded, ...(asbEnabled !== undefined && { asbEnabled }) };
 }
 
 function match(data: Buffer, start: number): Match {
   const t = (k: number) => data[start + k];
   const available = data.length - start;
-  const need = (n: number, reply?: Reply): Match =>
-    available >= n ? { kind: 'complete', length: n, reply } : INCOMPLETE;
+  const need = (n: number, reply?: Reply, asb?: boolean): Match =>
+    available >= n ? { kind: 'complete', length: n, reply, asb } : INCOMPLETE;
   const lengthAt = (k: number) => t(k) | (t(k + 1) << 8);
   const pass = (n: number): Match => (available >= n ? { kind: 'passthrough', length: n } : INCOMPLETE);
 
   switch (t(0)) {
     case 0x10: // DLE
       if (available < 2) return INCOMPLETE;
-      if (t(1) === 0x04) return need(3, () => [realTimeStatus(t(2))]); // DLE EOT n
+      if (t(1) === 0x04) return need(3, (_, state) => [realTimeStatus(t(2), state)]); // DLE EOT n
       if (t(1) === 0x14) {
         // DLE DC4 fn
         if (available < 3) return INCOMPLETE;
         switch (t(2)) {
           case 0x07: // transmit specified status
-            return need(4, () => {
-              if (t(3) === 1) return ASB_STATUS;
+            return need(4, (_, state) => {
+              if (t(3) === 1) return asbStatus(state);
               if (t(3) === 2) return EXTENDED_ASB;
               return [0x37, 0x23, 0x30, 0x00];
             });
@@ -122,7 +150,7 @@ function match(data: Buffer, start: number): Match {
         case 0x72: // GS r n
           return need(3, () => [0x00]);
         case 0x61: // GS a n: enable ASB
-          return need(3, () => (t(2) !== 0 ? ASB_STATUS : []));
+          return need(3, (_, state) => (t(2) !== 0 ? asbStatus(state) : []), available >= 3 && t(2) !== 0);
         case 0x76: // GS v 0 m xL xH yL yH d1…dk: raster bit image
           if (available < 8) return INCOMPLETE;
           return pass(8 + lengthAt(4) * lengthAt(6));
@@ -149,29 +177,21 @@ function match(data: Buffer, start: number): Match {
               return [0x37, 0x27, ...Buffer.from(String(a)), 0x1f, ...Buffer.from(a === 3 ? '6' : '0'), 0x00];
             });
           }
-          // GS ( H fn 48: process ID response, sent after the job has printed
-          return need(5 + length, () =>
-            length === 6 && t(5) === 0x30 ? [0x37, 0x22, t(7), t(8), t(9), t(10), 0x00] : [],
-          );
+          // GS ( H fn 48: process ID response, sent after the job has printed (never, while it can't print)
+          if (available < 5 + length) return INCOMPLETE;
+          const processId = length === 6 && t(5) === 0x30;
+          return {
+            kind: 'complete',
+            length: 5 + length,
+            jobEnd: processId,
+            reply: (_, state) => (processId && !printBlocker(state) ? [0x37, 0x22, t(7), t(8), t(9), t(10), 0x00] : []),
+          };
         }
         default:
           return NONE;
       }
     default:
       return NONE;
-  }
-}
-
-function realTimeStatus(n: number): number {
-  switch (n) {
-    case 2:
-      return OFFLINE_STATUS;
-    case 3:
-      return ERROR_STATUS;
-    case 4:
-      return PAPER_STATUS;
-    default:
-      return PRINTER_STATUS;
   }
 }
 
