@@ -5,19 +5,7 @@ A virtual **Epson TM printer** for testing apps built on the Epson ePOS SDK, suc
 without hardware. The real, unmodified SDK in your app discovers it, connects to it and prints to it.
 Receipts show up in a browser viewer and through a REST API.
 
-```
- iOS Simulator / device                         this emulator (Node.js)
-┌──────────────────────────┐   UDP 3289 (ENPC)   ┌───────────────────────────┐
-│ App                      │ ──discovery──────▶ │ ENPC responder            │
-│  └ react-native-esc-pos- │ ◀──model/MAC/IP──  │  (name, network, owner)   │
-│     printer              │                    │                           │
-│      └ Epson ePOS SDK    │   TCP 9100         │ ESC/POS query responder   │
-│                          │ ──connect/print──▶ │  (status, ASB, GS I, …)   │
-│                          │ ◀──status/acks───  │ ESC/POS parser → receipts │
-└──────────────────────────┘                    └─────────────┬─────────────┘
-                                                              │ HTTP 8080
-                                                     receipt viewer + REST API
-```
+![Receipt viewer with a printed receipt](./docs/images/viewer.png)
 
 ## Status (v0.1)
 
@@ -35,49 +23,50 @@ Verified with Epson ePOS SDK **2.39.0** (iOS) through the `react-native-esc-pos-
 | Printer states (connected, online, cover open, paper OK / near end / empty) | ✅ set from the viewer or the REST API, see [Printer state](#printer-state) |
 | Bluetooth / USB targets | ❌ network (TCP) only |
 
-## Desktop app (macOS / Windows)
+## Installation
 
-The same emulator and viewer packaged with Electron. It runs the same code as the CLI and serves the same web UI, so
-`http://localhost:8080` keeps working in a browser while the app runs.
+### Desktop app (macOS / Windows)
 
-| Platform | Download (GitHub Releases / CI artifacts) |
+Download the latest build from the [**Releases page**](https://github.com/tr3v3r/react-native-esc-pos-printer-emulator/releases/latest):
+
+| Platform | File |
 |---|---|
 | macOS (Apple silicon / Intel) | `esc-pos-printer-emulator-<version>-mac-arm64.dmg` / `-mac-x64.dmg` (also `.zip`) |
 | Windows (x64 / ARM64) | `esc-pos-printer-emulator-<version>-win-x64.exe` / `-win-arm64.exe` installer, or `-win-portable-x64.exe` |
 
-- **Menu → Printer:** open the viewer in your browser, clear receipts (⌘/Ctrl+K), toggle verbose logging.
-- **Logs** button in the viewer: live emulator log, since the app has no terminal.
-- Only one instance can run, because TCP 9100 and UDP 3289 are exclusive. If 8080 is taken, the viewer moves to a free port.
-- **Builds are not code-signed.**
-  - macOS: on first launch, right-click the app → **Open**, or run
-    `xattr -dr com.apple.quarantine "/Applications/ESC-POS Printer Emulator.app"`.
-  - Windows: SmartScreen → **More info → Run anyway**.
-  - Allow incoming connections when the firewall asks, so devices on the LAN can reach the printer.
+**Builds are not code-signed.**
 
-Build locally:
+- macOS: on first launch, right-click the app → **Open**, or run
+  `xattr -dr com.apple.quarantine "/Applications/ESC-POS Printer Emulator.app"`.
+- Windows: SmartScreen → **More info → Run anyway**.
+- Allow incoming connections when the firewall asks, so devices on the LAN can reach the printer.
 
-```bash
-npm run desktop     # run from source
-npm run dist:mac    # release/*.dmg, *.zip   (arm64 + x64)
-npm run dist:win    # release/*.exe          (NSIS x64 + arm64, portable x64); also works on macOS without Wine
-```
+### CLI (Node.js)
 
-CI (`.github/workflows/ci.yml`) builds both platforms on native runners. It launches each packaged app, runs
-`scripts/smoke-test.mjs` (ENPC discovery, TCP status, print and acknowledgement, REST), and publishes a GitHub
-release for `v*` tags.
-
-## Usage (CLI)
+Requires Node.js ≥ 22.18.
 
 ```bash
+git clone https://github.com/tr3v3r/react-native-esc-pos-printer-emulator.git
+cd react-native-esc-pos-printer-emulator
 npm install
-npm run build
-npm start            # or: node dist/index.js --verbose
-# development (Node ≥ 22.18 runs the TypeScript sources directly):
-npm run dev
-npm run smoke-test   # end-to-end check against a running emulator
+npm start
 ```
 
-Then open **http://localhost:8080** for the receipt viewer.
+For development, building the desktop app, CI and internals, see [DEVELOPMENT.md](./DEVELOPMENT.md).
+
+## Usage
+
+Start the app (or `npm start`), then open **http://localhost:8080** for the receipt viewer. The desktop app serves
+the same viewer, so the URL works in a browser while the app runs.
+
+- **Menu → Printer** (desktop app): open the viewer in your browser, clear receipts (⌘/Ctrl+K), toggle verbose logging.
+- **Logs** button in the viewer: live emulator log.
+- Only one instance can run, because TCP 9100 and UDP 3289 are exclusive. Stop any other printer emulator first.
+  If 8080 is taken, the desktop app moves the viewer to a free port.
+
+### Options
+
+Pass them after `--` with npm, e.g. `npm start -- --model TM-T88VI --verbose`.
 
 | Option | Env | Default | |
 |---|---|---|---|
@@ -87,8 +76,6 @@ Then open **http://localhost:8080** for the receipt viewer.
 | `--http-port` | `HTTP_PORT` | `8080` | Viewer and REST API |
 | `--address` | `PRINTER_ADDRESS` | auto | IPv4 to advertise to LAN clients |
 | `-v, --verbose` | `VERBOSE=1` | off | Log every ENPC datagram and TCP byte (hex) |
-
-UDP 3289 (discovery) and TCP 9100 must be free. Stop any other printer emulator first.
 
 > **Ports are fixed by the SDK.** The ePOS SDK has the print port hard-coded: 9100 for `TCP:` targets and 9143 for
 > `TCPS:`. A target can't carry a port (e.g. `TCP:127.0.0.1:8082` is not supported), and ENPC always uses UDP 3289.
@@ -164,33 +151,10 @@ On iOS 27 simulators, the library's example app needs
 **Physical devices** on the same Wi-Fi use the regular broadcast, or `target: 'TCP:<Mac IP>'`. Allow incoming
 connections for `node` in the macOS firewall.
 
-## How it works
+## Development
 
-The ePOS SDK talks to TM printers over two channels:
-
-1. **ENPC (UDP 3289).** Each datagram is `"EPSON"` + `Q`/`C` + device type, device number, a 16-bit function code,
-   a result code and a length, followed by the data. Replies use the lower-case type letter.
-   * Discovery sends function `0x0000` (broadcast), then `0x0001` (name), `0x0010` (network settings) and `0x0131`
-     (secure print).
-   * `connect()` asks function `0x0017` (print-port owner) before and after its TCP handshake. Before the handshake
-     the owner must be `0.0.0.0`. After it, the owner must be one of the client's own non-loopback addresses,
-     otherwise the SDK drops the socket and retries forever. For clients on this machine the emulator therefore
-     reports the Mac's LAN address.
-2. **ESC/POS (TCP 9100).** On connect, the SDK sends real-time status (`DLE EOT`), Automatic Status Back
-   (`GS a`), customize values (`GS ( E`), `GS I` and buffer clear (`DLE DC4 8`), and waits for each reply.
-   Every `sendData()` ends with `GS ( H` (process ID). `sendData` resolves only after the printer echoes it,
-   which also marks the end of a receipt in the emulator.
-
-Clients on this machine get their UDP replies from a socket bound to `127.0.0.1:3289`, and are told the printer
-lives at `127.0.0.1`.
-
-## Roadmap
-
-- More state simulation (drawer, mechanical / cutter errors, battery for mobile models)
-- Real barcode and QR rendering
-- Android emulator: the emulator reaches the host as `10.0.2.2`, and UDP discovery through the emulator NAT needs checking
-- Several virtual printers (different ports or IP aliases)
-- Printer settings and information APIs (`getPrinterSetting`, `getPrinterInformation`)
+Running from source, building the desktop app, CI, how the emulator works and the roadmap are in
+[DEVELOPMENT.md](./DEVELOPMENT.md).
 
 ## Credits
 
